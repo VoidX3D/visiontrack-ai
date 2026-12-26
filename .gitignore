@@ -3,4 +3,6 @@ __pycache__/
 *.pyc
 outputs/
 config/settings.json
+config/runtime/
+config/ui_assets/
 .pytest_cache/

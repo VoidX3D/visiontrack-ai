@@ -1,0 +1,11 @@
+# VisionTrack AI — runtime dependencies
+# Tested with Python 3.14 on Linux (CPU-only PyTorch build; no NVIDIA GPU needed).
+# The project ships with a working .venv; this file is for reinstalling elsewhere:
+#   python -m venv .venv && .venv/bin/pip install -r requirements.txt
+PySide6-Essentials==6.12.1
+ultralytics==8.4.257
+opencv-python==5.1.0.95
+pillow==13.0.0
+numpy==2.5.5
+torch==2.16.0
+torchvision==0.29.2
