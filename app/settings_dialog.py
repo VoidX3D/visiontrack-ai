@@ -31,16 +31,19 @@ from . import theme
 from .config import (
     ALLOWED_IMGSZ,
     COCO_CLASSES,
-    COMMON_CLASSES,
+    CONFIG_VERSION,
+    EVERYDAY_CLASSES,
+    EVERYDAY_NAMES,
     PROJECT_ROOT,
     SAMPLE_VIDEO,
     SAMPLE_VIDEO_REL,
     TARGET_FPS_CHOICES,
     AppConfig,
+    default_classes_for_catalog,
     imgsz_label,
     model_label,
 )
-from .detector import available_devices
+from .detector import available_devices, read_model_classes
 from .recorder import ensure_output_dirs
 from .sources import CameraInfo, SourceError, list_cameras, probe_video
 from .widgets import hline, make_label
@@ -214,8 +217,14 @@ class SettingsDialog(QDialog):
         self._initial = config.copy()
         self._result: AppConfig | None = None
         self._cameras: list[CameraInfo] = []
-        self._class_checks: list[tuple[int, QCheckBox]] = []
         self._sliders: dict[str, SliderField] = {}
+        # Class catalog currently shown (may differ from COCO for custom models).
+        self._class_catalog: list[str] = list(COCO_CLASSES)
+        self._class_states: list[bool] = [
+            i in set(EVERYDAY_CLASSES) for i in range(len(COCO_CLASSES))
+        ]
+        self._show_all_classes = False
+        self._class_checks: list[tuple[int, QCheckBox]] = []
 
         self._build()
         self._populate_devices()
@@ -305,7 +314,7 @@ class SettingsDialog(QDialog):
 
         classes = _Page(
             "Object classes",
-            "Choose which of the 80 COCO classes the pretrained head reports. Unchecked classes are ignored for detection and tracking.",
+            "Everyday objects (people, vehicles, bags, tableware, furniture, electronics, appliances) are enabled by default. The list follows the selected model, so custom-trained models show their own classes.",
         )
         self._build_classes_page(classes)
         self._add_page("Classes", classes, "check")
@@ -379,9 +388,20 @@ class SettingsDialog(QDialog):
     def _build_detection_page(self, page: _Page) -> None:
         card, lay = _make_card("Model & device")
         grid = _make_grid()
+        self._model_preset = QComboBox()
+        self._populate_model_presets()
+        self._model_preset.activated.connect(self._on_model_preset_activated)
+        r = _add_field(
+            grid,
+            0,
+            "Bundled model",
+            self._model_preset,
+            "Weights already installed in the project folder. YOLO11n is fastest for live CPU video; YOLO11s is more accurate on small objects but roughly 2–3× slower on CPU.",
+        )
         self._model_edit = QLineEdit()
         self._model_edit.setPlaceholderText("yolo11n.pt")
         self._model_edit.setClearButtonEnabled(False)
+        self._model_edit.editingFinished.connect(self._on_model_path_changed)
         browse_model = QPushButton("Browse…")
         browse_model.setProperty("variant", "outline")
         browse_model.setIcon(theme.icon("folder", theme.TEXT_SOFT, 15))
@@ -394,11 +414,13 @@ class SettingsDialog(QDialog):
         rl.addWidget(browse_model)
         r = _add_field(
             grid,
-            0,
+            r,
             "Model weights",
             row_w,
-            "Path to a local YOLO weights file (relative to the project or absolute). Nothing is downloaded at runtime.",
+            "Path to a local YOLO weights file (relative to the project or absolute) — the stock COCO model or a custom-trained one. Nothing is downloaded at runtime.",
         )
+        self._model_info = make_label("80 COCO classes.", "hint", wrap=True)
+        r = _add_field(grid, r, "Model classes", self._model_info)
         self._device_combo = QComboBox()
         r = _add_field(
             grid,
@@ -409,6 +431,8 @@ class SettingsDialog(QDialog):
         )
         lay.addLayout(grid)
         page.add(card)
+        # Keep a reference to the detection page for programmatic navigation.
+        self._detection_page = page
 
         card, lay = _make_card("Inference parameters")
         grid = _make_grid()
@@ -473,12 +497,114 @@ class SettingsDialog(QDialog):
                 self._initial.device,
             )
 
+    # -- Model catalog helpers ------------------------------------------
+    _MODEL_HINTS = {
+        "yolo11n": "fast real-time (recommended on CPU)",
+        "yolo11s": "higher accuracy, slower on CPU",
+        "yolo11m": "high accuracy, needs a GPU for live video",
+        "yolo11l": "very high accuracy, needs a GPU",
+        "yolo11x": "maximum accuracy, needs a GPU",
+    }
+
+    def _populate_model_presets(self) -> None:
+        self._model_preset.blockSignals(True)
+        self._model_preset.clear()
+        try:
+            files = [p for p in PROJECT_ROOT.glob("*.pt") if p.is_file()]
+        except OSError:
+            files = []
+        order = {"yolo11n.pt": 0, "yolo11s.pt": 1}
+        files.sort(key=lambda p: (order.get(p.name.lower(), 9), p.name.lower()))
+        for p in files:
+            hint = self._MODEL_HINTS.get(p.stem.lower())
+            label = model_label(p.name) + (f" — {hint}" if hint else " — local weights")
+            self._model_preset.addItem(label, p.name)
+        self._model_preset.addItem("Custom path (see Model weights below)…", None)
+        self._model_preset.blockSignals(False)
+
+    def _sync_model_preset(self) -> None:
+        raw = self._model_edit.text().strip()
+        target = raw
+        try:
+            p = AppConfig().resolve_path(raw).resolve()
+            target = p.relative_to(PROJECT_ROOT.resolve()).as_posix()
+        except Exception:
+            pass
+        idx = self._model_preset.findData(target)
+        if idx < 0:
+            idx = self._model_preset.findData(raw)
+        if idx < 0:
+            for i in range(self._model_preset.count() - 1, -1, -1):
+                if self._model_preset.itemData(i) is None:
+                    idx = i
+                    break
+        self._model_preset.blockSignals(True)
+        self._model_preset.setCurrentIndex(max(0, idx))
+        self._model_preset.blockSignals(False)
+
+    def _on_model_preset_activated(self, index: int) -> None:
+        data = self._model_preset.itemData(index)
+        if not data:
+            return
+        if self._model_edit.text().strip() != str(data):
+            self._model_edit.setText(str(data))
+            self._on_model_path_changed()
+
+    def _on_model_path_changed(self) -> None:
+        raw = self._model_edit.text().strip()
+        self._sync_model_preset()
+        if not raw:
+            self._update_model_info(None)
+            return
+        names = read_model_classes(raw)
+        if names is None:
+            self._update_model_info(None)
+            return
+        self._update_model_info(names)
+        if names == self._class_catalog:
+            return
+        # Different model class list: reset the selection to that model's defaults.
+        self._set_class_catalog(names, default_classes_for_catalog(names))
+
+    def _set_class_catalog(self, names: list[str], enabled_ids: list[int]) -> None:
+        self._class_catalog = [str(n) for n in names]
+        enabled = set(int(i) for i in enabled_ids)
+        self._class_states = [i in enabled for i in range(len(self._class_catalog))]
+        self._show_all_classes = self._class_catalog != list(COCO_CLASSES)
+        self._show_all_btn.blockSignals(True)
+        self._show_all_btn.setChecked(self._show_all_classes)
+        self._show_all_btn.setVisible(self._class_catalog == list(COCO_CLASSES))
+        self._show_all_btn.blockSignals(False)
+        self._rebuild_class_grid()
+        self._apply_class_filter(self._class_filter.text())
+        self._update_class_count()
+
+    def _update_model_info(self, names: list[str] | None) -> None:
+        if names is None:
+            self._model_info.setText(
+                "Could not read classes from this file — check the path or pick another .pt model."
+            )
+            self._model_info.setStyleSheet("color: #F87171;")
+            return
+        self._model_info.setStyleSheet("")
+        if list(names) == list(COCO_CLASSES):
+            self._model_info.setText(
+                "80 COCO classes — everyday-object filter applied by default."
+            )
+        else:
+            preview = ", ".join(names[:6]) + ("…" if len(names) > 6 else "")
+            word = "class" if len(names) == 1 else "classes"
+            self._model_info.setText(f"Custom model · {len(names)} {word}: {preview}")
+
     # -- Classes page ---------------------------------------------------
     def _build_classes_page(self, page: _Page) -> None:
-        card, lay = _make_card("Class filter")
+        card, lay = _make_card(
+            "Class filter",
+            "Only checked classes are detected, tracked and counted. Unchecked classes are ignored before tracking, so they never appear as boxes or IDs.",
+        )
         top = QHBoxLayout()
         top.setSpacing(8)
-        self._class_count = QLabel("80 of 80 enabled")
+        self._class_count = QLabel("")
         self._class_count.setProperty("role", "value")
         top.addWidget(self._class_count)
         top.addStretch(1)
@@ -493,11 +619,15 @@ class SettingsDialog(QDialog):
         btn_row = QHBoxLayout()
         btn_row.setSpacing(6)
         for label, tooltip, fn in (
-            ("All", "Enable all 80 COCO classes", lambda: self._set_classes("all")),
             (
-                "Common",
-                "Enable common exhibition classes: people, vehicles, bags, bottles, chairs, laptops, phones…",
-                lambda: self._set_classes("common"),
+                "Everyday",
+                "Enable everyday objects recognised in this model: people, vehicles, bags, tableware, furniture, electronics, appliances, personal items.",
+                lambda: self._set_classes("everyday"),
+            ),
+            (
+                "All",
+                "Enable every class of the current model",
+                lambda: self._set_classes("all"),
             ),
             ("None", "Disable all classes", lambda: self._set_classes("none")),
         ):
@@ -507,32 +637,32 @@ class SettingsDialog(QDialog):
             b.clicked.connect(fn)
             btn_row.addWidget(b)
         btn_row.addStretch(1)
+        self._show_all_btn = QPushButton("Show all COCO classes")
+        self._show_all_btn.setProperty("variant", "chip")
+        self._show_all_btn.setCheckable(True)
+        self._show_all_btn.setToolTip(
+            "Also list non-everyday COCO classes (animals, airplanes, sports gear, food…) so they can be enabled manually."
+        )
+        self._show_all_btn.toggled.connect(self._on_show_all_toggled)
+        btn_row.addWidget(self._show_all_btn)
         lay.addLayout(btn_row)
         lay.addWidget(hline())
+
+        self._class_catalog_note = make_label("", "hint", wrap=True)
+        lay.addWidget(self._class_catalog_note)
 
         scroll = QScrollArea()
         scroll.setWidgetResizable(True)
         scroll.setFrameShape(QFrame.Shape.NoFrame)
-        scroll.setMinimumHeight(300)
+        scroll.setMinimumHeight(280)
         scroll.setStyleSheet("QScrollArea { background: transparent; }")
-        holder = QWidget()
-        grid = QGridLayout(holder)
-        grid.setContentsMargins(2, 6, 8, 6)
-        grid.setHorizontalSpacing(16)
-        grid.setVerticalSpacing(9)
-        self._class_checks = []
-        for idx, name in enumerate(COCO_CLASSES):
-            cb = QCheckBox(name)
-            cb.setToolTip(f"COCO class {idx}: {name}")
-            cb.toggled.connect(self._on_class_toggled)
-            self._class_checks.append((idx, cb))
-            grid.addWidget(cb, idx // 3, idx % 3, Qt.AlignmentFlag.AlignLeft)
-        grid.setColumnStretch(0, 1)
-        grid.setColumnStretch(1, 1)
-        grid.setColumnStretch(2, 1)
-        grid.setRowStretch(len(COCO_CLASSES) // 3 + 1, 1)
-        scroll.setWidget(holder)
-        lay.addWidget(scroll)
+        self._class_holder = QWidget()
+        self._class_grid = QGridLayout(self._class_holder)
+        self._class_grid.setContentsMargins(2, 6, 8, 6)
+        self._class_grid.setHorizontalSpacing(16)
+        self._class_grid.setVerticalSpacing(9)
+        scroll.setWidget(self._class_holder)
+        lay.addWidget(scroll, 1)
 
         self._class_warning = make_label(
             "Select at least one class so the detector has something to look for.",
@@ -542,38 +672,110 @@ class SettingsDialog(QDialog):
         self._class_warning.hide()
         lay.addWidget(self._class_warning)
         page.add(card)
+        self._rebuild_class_grid()
+
+    def _rebuild_class_grid(self) -> None:
+        grid = self._class_grid
+        while grid.count():
+            item = grid.takeAt(0)
+            w = item.widget()
+            if w is not None:
+                w.setParent(None)
+                w.deleteLater()
+        self._class_checks = []
+        is_coco = self._class_catalog == list(COCO_CLASSES)
+        everyday_set = set(EVERYDAY_CLASSES)
+        shown = [
+            idx
+            for idx in range(len(self._class_catalog))
+            if self._show_all_classes or not is_coco or idx in everyday_set
+        ]
+        for pos, idx in enumerate(shown):
+            name = self._class_catalog[idx]
+            cb = QCheckBox(name)
+            cb.setToolTip(
+                f"COCO class {idx}: {name}" if is_coco else f"Model class {idx}: {name}"
+            )
+            cb.setChecked(bool(self._class_states[idx]))
+            cb.toggled.connect(
+                lambda checked, i=idx: self._on_class_toggled(i, checked)
+            )
+            self._class_checks.append((idx, cb))
+            grid.addWidget(cb, pos // 3, pos % 3, Qt.AlignmentFlag.AlignLeft)
+        grid.setColumnStretch(0, 1)
+        grid.setColumnStretch(1, 1)
+        grid.setColumnStretch(2, 1)
+        grid.setRowStretch(len(shown) // 3 + 1, 1)
+        self._update_catalog_note()
+
+    def _update_catalog_note(self) -> None:
+        is_coco = self._class_catalog == list(COCO_CLASSES)
+        if is_coco:
+            if self._show_all_classes:
+                self._class_catalog_note.setText(
+                    "Showing all 80 COCO classes (including animals, airplanes, sports gear and food)."
+                )
+            else:
+                self._class_catalog_note.setText(
+                    "Everyday view: 40 useful classes shown. Other COCO classes (animals, airplanes, sports gear, food…) are hidden and stay disabled unless you press “All”."
+                )
+        else:
+            self._class_catalog_note.setText(
+                f"Custom model classes ({len(self._class_catalog)}). A custom-trained model can detect objects beyond COCO, such as stones or product parts — everything it knows is listed here."
+            )
+
+    def _on_show_all_toggled(self, checked: bool) -> None:
+        self._show_all_classes = bool(checked)
+        self._rebuild_class_grid()
+        self._apply_class_filter(self._class_filter.text())
+        self._update_class_count()
 
     def _apply_class_filter(self, text: str) -> None:
         needle = text.strip().lower()
         for idx, cb in self._class_checks:
-            hay = f"{idx} {COCO_CLASSES[idx]}".lower()
+            name = self._class_catalog[idx] if idx < len(self._class_catalog) else ""
+            hay = f"{idx} {name}".lower()
             cb.setVisible(not needle or needle in hay)
 
     def _set_classes(self, mode: str) -> None:
         if mode == "all":
-            chosen = set(range(len(COCO_CLASSES)))
-        elif mode == "common":
-            chosen = set(COMMON_CLASSES)
+            chosen = set(range(len(self._class_catalog)))
+        elif mode == "everyday":
+            chosen = {
+                i
+                for i, name in enumerate(self._class_catalog)
+                if name in EVERYDAY_NAMES
+            }
         else:
             chosen = set()
+        self._class_states = [i in chosen for i in range(len(self._class_catalog))]
         for idx, cb in self._class_checks:
             cb.blockSignals(True)
             cb.setChecked(idx in chosen)
             cb.blockSignals(False)
         self._update_class_count()
 
-    def _on_class_toggled(self, _checked: bool) -> None:
+    def _on_class_toggled(self, idx: int, checked: bool) -> None:
+        if 0 <= idx < len(self._class_states):
+            self._class_states[idx] = bool(checked)
         self._update_class_count()
 
     def _update_class_count(self) -> None:
-        enabled = sum(1 for _, cb in self._class_checks if cb.isChecked())
-        total = len(self._class_checks)
-        self._class_count.setText(f"{enabled} of {total} enabled")
-        self._class_warning.setVisible(enabled == 0)
-        if enabled == 0:
-            self._class_count.setStyleSheet("color: #FBBF24;")
+        total = len(self._class_catalog)
+        states = self._class_states
+        enabled = sum(1 for s in states[:total] if s)
+        is_coco = self._class_catalog == list(COCO_CLASSES)
+        if is_coco and not self._show_all_classes:
+            shown_on = sum(1 for i in EVERYDAY_CLASSES if i < total and states[i])
+            hidden_on = enabled - shown_on
+            text = f"{shown_on} of {len(EVERYDAY_CLASSES)} everyday classes enabled"
+            if hidden_on > 0:
+                text += f" · {hidden_on} other COCO enabled"
         else:
-            self._class_count.setStyleSheet("")
+            text = f"{enabled} of {total} classes enabled"
+        self._class_count.setText(text)
+        self._class_warning.setVisible(enabled == 0)
+        self._class_count.setStyleSheet("color: #FBBF24;" if enabled == 0 else "")
 
     # -- Tracking & motion page -----------------------------------------
     def _build_tracking_page(self, page: _Page) -> None:
@@ -897,6 +1099,7 @@ class SettingsDialog(QDialog):
                 self._model_edit.setText(str(p))
         except Exception:
             self._model_edit.setText(path)
+        self._on_model_path_changed()
 
     def _browse_video(self) -> None:
         start = str(PROJECT_ROOT)
@@ -1066,7 +1269,10 @@ class SettingsDialog(QDialog):
 
     # -- load / collect -------------------------------------------------
     def _load_widgets(self, cfg: AppConfig) -> None:
+        self._model_edit.blockSignals(True)
         self._model_edit.setText(cfg.model_path)
+        self._model_edit.blockSignals(False)
+        self._sync_model_preset()
         idx = self._device_combo.findData(cfg.device)
         if idx >= 0:
             self._device_combo.setCurrentIndex(idx)
@@ -1085,11 +1291,18 @@ class SettingsDialog(QDialog):
         self._sliders["conf"].setValue(round(cfg.conf * 100))
         self._sliders["iou"].setValue(round(cfg.iou * 100))
 
-        enabled = set(int(c) for c in cfg.enabled_classes)
-        for idx, cb in self._class_checks:
-            cb.blockSignals(True)
-            cb.setChecked(idx in enabled)
-            cb.blockSignals(False)
+        raw_model = cfg.model_path.strip()
+        names = read_model_classes(raw_model) if raw_model else None
+        catalog = list(names) if names else list(COCO_CLASSES)
+        n = len(catalog)
+        enabled = {int(c) for c in cfg.enabled_classes}
+        states = [i in enabled for i in range(n)]
+        if names is None or not any(states):
+            # Unreadable model or ids from a different model: use sensible defaults.
+            defaults = set(default_classes_for_catalog(catalog))
+            states = [i in defaults for i in range(n)]
+        self._update_model_info(names)
+        self._set_class_catalog(catalog, [i for i, on in enumerate(states) if on])
 
         self._sliders["track_buffer"].setValue(int(cfg.track_buffer))
         self._sliders["forget_timeout"].setValue(round(cfg.forget_timeout_s * 10))
@@ -1138,7 +1351,27 @@ class SettingsDialog(QDialog):
         raw = self._model_edit.text().strip()
         if not raw:
             return None, "Model weights path cannot be empty.", 0
-        enabled = [idx for idx, cb in self._class_checks if cb.isChecked()]
+        model_path = AppConfig().resolve_path(raw)
+        if not model_path.exists():
+            return (
+                None,
+                f"Model weights not found: {model_path}. Keep yolo11n.pt in the project folder or browse to a local .pt weights file.",
+                0,
+            )
+        if not model_path.is_file():
+            return None, f"Model path is not a file: {model_path}", 0
+        catalog = read_model_classes(raw)
+        if catalog is None:
+            return (
+                None,
+                f"Could not read a YOLO detection model from {model_path.name}. Choose a valid .pt weights file.",
+                0,
+            )
+        if catalog == self._class_catalog:
+            enabled = [i for i, on in enumerate(self._class_states) if on]
+        else:
+            # Path changed without leaving the field: use the new model's defaults.
+            enabled = default_classes_for_catalog(catalog)
         if not enabled:
             return None, "Select at least one object class to detect.", 1
         src_type = self._source_type.currentData() or "camera"
@@ -1180,6 +1413,7 @@ class SettingsDialog(QDialog):
             "show_arrows": self._overlay_checks["show_arrows"].isChecked(),
             "show_hud": self._overlay_checks["show_hud"].isChecked(),
             "exhibition": self._initial.exhibition,
+            "config_version": CONFIG_VERSION,
         }
         try:
             cfg = AppConfig.from_dict(data, strict=True)

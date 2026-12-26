@@ -123,7 +123,7 @@ _HELP_HTML = """
 
 <table cellspacing="0" cellpadding="7" width="100%" style="margin-bottom:10px;">
 <tr><td width="116" valign="top"><span style="color:#22D3EE; font-weight:700;">DETECTION</span></td>
-<td style="color:#B9C6D6;">A pretrained <b style="color:#E9EFF7;">YOLO11n</b> model (trained on COCO-80) finds objects in each frame. Every box has a class name, confidence score and coordinates mapped back to the source frame.</td></tr>
+<td style="color:#B9C6D6;">A pretrained <b style="color:#E9EFF7;">YOLO11n</b> model finds objects in each frame. By default only <b>everyday objects</b> are detected — person, phone, laptop, bag, bottle, cup, chair, car, book and similar — while irrelevant COCO classes (airplane, zebra, frisbee…) are filtered out. Every box carries a class name, confidence and coordinates mapped back to the source frame.</td></tr>
 <tr><td valign="top"><span style="color:#A78BFA; font-weight:700;">TRACKING</span></td>
 <td style="color:#B9C6D6;">A <b style="color:#E9EFF7;">ByteTrack</b> tracker links detections across frames into track IDs. IDs shown as <b>#12</b> are tracking numbers for this session, not biometric identities.</td></tr>
 <tr><td valign="top"><span style="color:#34D399; font-weight:700;">TRAILS &amp; MOTION</span></td>
@@ -131,6 +131,10 @@ _HELP_HTML = """
 <tr><td valign="top"><span style="color:#FBBF24; font-weight:700;">COUNTING</span></td>
 <td style="color:#B9C6D6;">An optional virtual line counts crossings in each direction using the track centre and a small hysteresis band. Horizontal lines count down / up; vertical lines count right / left.</td></tr>
 </table>
+
+<h3 style="color:#7E8FA4; letter-spacing:1px;">EVERYDAY OBJECTS &amp; CUSTOM CLASSES</h3>
+<p style="color:#B9C6D6;">Detecting only the 40 everyday COCO classes removes noise and speeds nothing down — the filter is applied at detection time. Change the selection in <b style="color:#E9EFF7;">Settings → Classes</b> (press <b>Show all COCO classes</b> to reveal the rest).<br>
+COCO has <b>no "stone" or "rock" class</b>, so stones cannot be detected with the bundled pretrained weights. To detect stones or any other custom item, train or obtain a YOLO detection model for those classes, drop the <b>.pt</b> file into the project folder and pick it under <b>Settings → Detection → Model weights</b> (or the Bundled model list). The Classes page then lists that model's own classes. For more accuracy on small objects, switch to the bundled <b>YOLO11s</b> model or raise the processing resolution to 512/640 (slower on CPU).</p>
 
 <h3 style="color:#7E8FA4; letter-spacing:1px;">CONTROLS &amp; SHORTCUTS</h3>
 <table cellspacing="0" cellpadding="5" width="100%">
@@ -162,7 +166,8 @@ _HELP_HTML = """
 <h3 style="color:#7E8FA4; letter-spacing:1px;">LIMITATIONS — HONEST NOTES</h3>
 <ul style="color:#B9C6D6;">
 <li>ByteTrack associates detections by motion and overlap only; it has no appearance re-identification. IDs can swap after long occlusions, in dense crowds, or when someone leaves and re-enters the frame.</li>
-<li>Detection quality depends on the pretrained COCO-80 classes, lighting, distance and motion blur. Small or unusual objects may be missed, and confidence is a model score, not a guarantee.</li>
+<li>Detection quality depends on the selected model, lighting, distance and motion blur. The bundled weights know only COCO classes; small objects (a distant phone) may need 512/640 processing resolution, and the more accurate YOLO11s runs at only a few frames per second on CPU. Confidence is a model score, not a guarantee, and false positives can still occur.</li>
+<li>Stones, specific product parts and other non-COCO objects are not recognised by the bundled model; they require a custom-trained YOLO model selected in Settings → Detection.</li>
 <li>Speeds, motion directions and crossing counts are estimated in the 2D image plane. Camera motion or perspective changes the numbers; they are not calibrated measurements.</li>
 <li>Crossing counts can miss or double-count in dense scenes if a track is briefly lost or re-identified near the line.</li>
 <li>On a CPU-only machine (no NVIDIA GPU) YOLO11n runs at roughly 5–15 FPS depending on resolution. The first start takes a few seconds while torch and the model load.</li>

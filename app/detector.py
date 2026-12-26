@@ -66,6 +66,54 @@ def validate_model_path(model_path: str) -> Path:
     return p
 
 
+# Cache of class-name lists read from model files: path -> (signature, names)
+_CLASS_NAMES_CACHE: dict[str, tuple[tuple[int, int], list[str]]] = {}
+
+
+def _normalise_names(raw: Any) -> list[str]:
+    """Convert Ultralytics `names` (dict or list) into an ordered list."""
+    if isinstance(raw, dict):
+        try:
+            return [str(raw[k]) for k in sorted(raw, key=lambda x: int(x))]
+        except Exception:
+            return [str(v) for _, v in sorted(raw.items(), key=lambda kv: str(kv[0]))]
+    if isinstance(raw, (list, tuple)):
+        return [str(v) for v in raw]
+    return []
+
+
+def read_model_classes(model_path: str) -> list[str] | None:
+    """Read a YOLO model's class names without keeping the model in memory.
+
+    Returns None when the file is missing, empty or not a readable YOLO model.
+    Used by the settings dialog to list a (possibly custom) model's classes.
+    Results are cached per file path + modification time.
+    """
+    try:
+        p = Path(model_path).expanduser()
+        if not p.is_absolute():
+            p = PROJECT_ROOT / p
+        if not p.is_file() or p.stat().st_size == 0:
+            return None
+        st = p.stat()
+        signature = (int(st.st_mtime_ns), int(st.st_size))
+        key = str(p.resolve())
+        cached = _CLASS_NAMES_CACHE.get(key)
+        if cached is not None and cached[0] == signature:
+            return list(cached[1])
+        from ultralytics import YOLO
+
+        model = YOLO(key)
+        names = _normalise_names(getattr(model, "names", None))
+        if not names:
+            return None
+        _CLASS_NAMES_CACHE[key] = (signature, names)
+        return list(names)
+    except Exception as exc:
+        log.warning("Could not read class names from %s: %s", model_path, exc)
+        return None
+
+
 def _tracker_yaml(track_buffer: int) -> Path:
     """Write (once) a ByteTrack config with the requested lost-track buffer."""
     buffer = max(5, min(120, int(track_buffer)))
@@ -118,7 +166,9 @@ class Detector:
         if self._model is None:
             return {}
         names = getattr(self._model, "names", {}) or {}
-        return {int(k): str(v) for k, v in names.items()}
+        if isinstance(names, dict):
+            return {int(k): str(v) for k, v in names.items()}
+        return {i: str(v) for i, v in enumerate(names)}
 
     def ensure_loaded(self, model_path: str, device: str = "auto") -> None:
         """Load the model (cached by path + resolved device) and warm it up."""

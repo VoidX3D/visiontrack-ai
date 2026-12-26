@@ -14,9 +14,11 @@ from app.config import COCO_CLASSES, PROJECT_ROOT
 from app.detector import (
     Detector,
     DetectorError,
+    _normalise_names,
     _tracker_yaml,
     available_devices,
     cuda_available,
+    read_model_classes,
     resolve_device,
     validate_model_path,
 )
@@ -71,6 +73,49 @@ class DetectorConfigTests(unittest.TestCase):
         self.assertIn(
             "track_buffer: 120", _tracker_yaml(999).read_text(encoding="utf-8")
         )
+
+    def test_read_model_classes_for_bundled_models(self):
+        for name in ("yolo11n.pt", "yolo11s.pt"):
+            with self.subTest(model=name):
+                self.assertTrue((PROJECT_ROOT / name).is_file())
+                names = read_model_classes(name)
+                self.assertEqual(names, COCO_CLASSES)
+        # The returned list is a copy of the cache
+        names = read_model_classes("yolo11n.pt")
+        names.append("mutated")
+        self.assertEqual(len(read_model_classes("yolo11n.pt")), 80)
+
+    def test_read_model_classes_bad_inputs_return_none(self):
+        self.assertIsNone(read_model_classes("no_such_model_xyz.pt"))
+        with tempfile.TemporaryDirectory() as tmp:
+            junk = Path(tmp) / "junk.pt"
+            junk.write_bytes(b"not a torch checkpoint")
+            self.assertIsNone(read_model_classes(str(junk)))
+            empty = Path(tmp) / "empty.pt"
+            empty.write_bytes(b"")
+            self.assertIsNone(read_model_classes(str(empty)))
+
+    def test_read_classes_from_custom_checkpoint(self):
+        """A custom-trained .pt with its own classes (e.g. stone) is readable."""
+        import warnings
+
+        from ultralytics import YOLO
+
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "stones.pt"
+            with warnings.catch_warnings():
+                warnings.simplefilter("ignore")
+                model = YOLO("yolo11n.yaml")
+                model.model.names = {0: "stone", 1: "person", 2: "laptop"}
+                model.save(str(path))
+            self.assertEqual(
+                read_model_classes(str(path)), ["stone", "person", "laptop"]
+            )
+
+    def test_normalise_names_orders_dict_and_list(self):
+        self.assertEqual(_normalise_names({2: "c", 0: "a", 1: "b"}), ["a", "b", "c"])
+        self.assertEqual(_normalise_names(["x", "y"]), ["x", "y"])
+        self.assertEqual(_normalise_names(None), [])
 
     def test_unloaded_detector_raises_and_empty_frame_guard(self):
         det = Detector()

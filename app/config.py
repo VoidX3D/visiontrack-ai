@@ -105,34 +105,82 @@ COCO_CLASSES: list[str] = [
     "toothbrush",
 ]
 
-# Objects that tend to matter in an exhibition / monitoring scene.
-COMMON_CLASSES: list[int] = [
-    0,
-    1,
-    2,
-    3,
-    5,
-    7,
-    24,
-    25,
-    26,
-    28,
-    39,
-    41,
-    56,
-    57,
-    62,
-    63,
-    64,
-    66,
-    67,
-    73,
+# Everyday objects worth detecting in a room, desk or street scene.
+# Detecting only these COCO classes by default keeps the overlay focused on
+# useful objects and avoids noise from animals, airplanes, sports gear, etc.
+EVERYDAY_CLASSES: list[int] = [
+    0,  # person
+    1,  # bicycle
+    2,  # car
+    3,  # motorcycle
+    5,  # bus
+    7,  # truck
+    24,  # backpack
+    25,  # umbrella
+    26,  # handbag
+    27,  # tie
+    28,  # suitcase
+    39,  # bottle
+    40,  # wine glass
+    41,  # cup
+    42,  # fork
+    43,  # knife
+    44,  # spoon
+    45,  # bowl
+    56,  # chair
+    57,  # couch
+    58,  # potted plant
+    59,  # bed
+    60,  # dining table
+    62,  # tv
+    63,  # laptop
+    64,  # mouse
+    65,  # remote
+    66,  # keyboard
+    67,  # cell phone
+    68,  # microwave
+    69,  # oven
+    70,  # toaster
+    71,  # sink
+    72,  # refrigerator
+    73,  # book
+    74,  # clock
+    75,  # vase
+    76,  # scissors
+    78,  # hair drier
+    79,  # toothbrush
 ]
+
+EVERYDAY_NAMES: frozenset[str] = frozenset(COCO_CLASSES[i] for i in EVERYDAY_CLASSES)
+
+# Settings schema version. v2 introduced the everyday-class default filter.
+CONFIG_VERSION = 2
+MAX_ENABLED_CLASS_ID = 999  # custom models may define their own class ids
 
 ALLOWED_IMGSZ = (320, 416, 512, 640)
 TARGET_FPS_CHOICES = (0.0, 15.0, 12.0, 10.0, 8.0, 5.0)
 SAMPLE_VIDEO_REL = "assets/sample/person-bicycle-car-detection.mp4"
 SAMPLE_VIDEO = PROJECT_ROOT / SAMPLE_VIDEO_REL
+
+
+def default_classes_for_catalog(names: list[str] | tuple[str, ...]) -> list[int]:
+    """Pick sensible enabled class ids for a model's class-name list.
+
+    - Standard COCO-80 models (YOLO11n/s/...): everyday objects only.
+    - A COCO subset (same names, fewer classes): the everyday ones it contains.
+    - Any custom model (unknown class names, e.g. trained for "stone"): all of
+      its classes are enabled, because the whole model is purpose-built.
+    """
+    catalog = [str(n) for n in names]
+    if not catalog:
+        return []
+    if catalog == COCO_CLASSES:
+        return list(EVERYDAY_CLASSES)
+    if all(name in COCO_CLASSES for name in catalog):
+        chosen = [i for i, name in enumerate(catalog) if name in EVERYDAY_NAMES]
+        if chosen:
+            return chosen
+    return list(range(len(catalog)))
 
 
 def _clamp(value: float, lo: float, hi: float) -> float:
@@ -156,9 +204,7 @@ class AppConfig:
     imgsz: int = 416  # inference / processing resolution
     conf: float = 0.35
     iou: float = 0.45
-    enabled_classes: list[int] = field(
-        default_factory=lambda: list(range(len(COCO_CLASSES)))
-    )
+    enabled_classes: list[int] = field(default_factory=lambda: list(EVERYDAY_CLASSES))
 
     # --- Tracking & motion ------------------------------------------------
     track_buffer: int = 30  # ByteTrack frames kept for re-association
@@ -180,6 +226,7 @@ class AppConfig:
     show_arrows: bool = True
     show_hud: bool = True
     exhibition: bool = False
+    config_version: int = CONFIG_VERSION
 
     # ------------------------------------------------------------------ #
     def copy(self) -> "AppConfig":
@@ -277,6 +324,10 @@ class AppConfig:
         get_float("conf", 0.01, 0.99)
         get_float("iou", 0.05, 0.95)
 
+        version = data.get("config_version", 1)
+        if isinstance(version, bool) or not isinstance(version, int):
+            version = 1
+
         if "enabled_classes" in data:
             raw = data["enabled_classes"]
             if isinstance(raw, list):
@@ -286,7 +337,7 @@ class AppConfig:
                     if (
                         isinstance(item, bool)
                         or not isinstance(item, int)
-                        or not (0 <= item < len(COCO_CLASSES))
+                        or not (0 <= item <= MAX_ENABLED_CLASS_ID)
                     ):
                         bad = True
                         break
@@ -294,13 +345,25 @@ class AppConfig:
                 if bad or (strict and not raw):
                     if strict:
                         raise ValueError(
-                            "'enabled_classes' must be a non-empty list of class ids (0-79)"
+                            "'enabled_classes' must be a non-empty list of class ids"
                         )
                     log.warning("Invalid enabled_classes; keeping default")
                 else:
                     cfg.enabled_classes = sorted(clean)
             elif strict:
                 raise ValueError("'enabled_classes' must be a list of class ids")
+
+        # Migration from v1 settings: the old default enabled all 80 COCO
+        # classes. Switch those configs to the everyday-object selection once.
+        if version < CONFIG_VERSION and set(cfg.enabled_classes) == set(
+            range(len(COCO_CLASSES))
+        ):
+            cfg.enabled_classes = list(EVERYDAY_CLASSES)
+            log.info(
+                "Migrated settings to v%d: everyday object classes enabled by default",
+                CONFIG_VERSION,
+            )
+        cfg.config_version = CONFIG_VERSION
 
         get_int("track_buffer", 5, 120)
         get_float("forget_timeout_s", 0.3, 10.0)
@@ -406,7 +469,7 @@ def imgsz_label(value: int) -> str:
     hints = {
         320: "fastest",
         416: "balanced (default)",
-        512: "detailed",
+        512: "detailed — better for small objects",
         640: "most precise, slowest",
     }
     return f"{value} px — {hints.get(value, 'custom')}"

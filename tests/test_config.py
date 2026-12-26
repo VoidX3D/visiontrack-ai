@@ -10,9 +10,11 @@ from pathlib import Path
 from app.config import (
     ALLOWED_IMGSZ,
     COCO_CLASSES,
-    COMMON_CLASSES,
+    CONFIG_VERSION,
+    EVERYDAY_CLASSES,
     SAMPLE_VIDEO,
     AppConfig,
+    default_classes_for_catalog,
     imgsz_label,
     model_label,
     source_label,
@@ -34,8 +36,9 @@ class ConfigDefaultsTests(unittest.TestCase):
         self.assertIn(cfg.imgsz, ALLOWED_IMGSZ)
         self.assertAlmostEqual(cfg.conf, 0.35)
         self.assertAlmostEqual(cfg.iou, 0.45)
-        self.assertEqual(cfg.enabled_classes, list(range(len(COCO_CLASSES))))
+        self.assertEqual(cfg.enabled_classes, list(EVERYDAY_CLASSES))
         self.assertEqual(len(COCO_CLASSES), 80)
+        self.assertEqual(cfg.config_version, CONFIG_VERSION)
         self.assertEqual(cfg.track_buffer, 30)
         self.assertAlmostEqual(cfg.forget_timeout_s, 2.0)
         self.assertAlmostEqual(cfg.trail_seconds, 1.6)
@@ -62,7 +65,7 @@ class ConfigDefaultsTests(unittest.TestCase):
         clone = cfg.copy()
         clone.enabled_classes.append(999)
         clone.conf = 0.9
-        self.assertEqual(len(cfg.enabled_classes), 80)
+        self.assertEqual(len(cfg.enabled_classes), len(EVERYDAY_CLASSES))
         self.assertAlmostEqual(cfg.conf, 0.35)
 
     def test_roundtrip_dict(self):
@@ -123,8 +126,65 @@ class ConfigValidationTests(unittest.TestCase):
         self.assertEqual(cfg.to_dict(), defaults.to_dict())
 
     def test_non_strict_invalid_class_list_falls_back_to_default(self):
-        cfg = AppConfig.from_dict({"enabled_classes": [0, 1, 99]})
-        self.assertEqual(cfg.enabled_classes, list(range(80)))
+        cfg = AppConfig.from_dict({"enabled_classes": [0, 1, 1000]})
+        self.assertEqual(cfg.enabled_classes, list(EVERYDAY_CLASSES))
+        cfg = AppConfig.from_dict({"enabled_classes": [-1, 2]})
+        self.assertEqual(cfg.enabled_classes, list(EVERYDAY_CLASSES))
+
+    def test_custom_model_class_ids_above_79_are_valid(self):
+        cfg = AppConfig.from_dict({"enabled_classes": [0, 95, 120]}, strict=True)
+        self.assertEqual(cfg.enabled_classes, [0, 95, 120])
+
+    def test_legacy_all_classes_config_migrates_to_everyday(self):
+        legacy = {"enabled_classes": list(range(80))}  # no config_version
+        cfg = AppConfig.from_dict(legacy)
+        self.assertEqual(cfg.enabled_classes, list(EVERYDAY_CLASSES))
+        self.assertEqual(cfg.config_version, CONFIG_VERSION)
+
+    def test_v2_all_classes_choice_is_preserved(self):
+        explicit = {
+            "enabled_classes": list(range(80)),
+            "config_version": CONFIG_VERSION,
+        }
+        self.assertEqual(AppConfig.from_dict(explicit).enabled_classes, list(range(80)))
+        self.assertEqual(
+            AppConfig.from_dict(explicit, strict=True).enabled_classes,
+            list(range(80)),
+        )
+
+    def test_everyday_set_focuses_on_everyday_objects(self):
+        for name in (
+            "person",
+            "laptop",
+            "cell phone",
+            "bottle",
+            "chair",
+            "car",
+            "book",
+        ):
+            self.assertIn(name, [COCO_CLASSES[i] for i in EVERYDAY_CLASSES])
+        for idx in (
+            4,
+            14,
+            22,
+            32,
+            45 + 1,
+        ):  # airplane, bird, zebra, sports ball, banana
+            self.assertNotIn(idx, EVERYDAY_CLASSES)
+        self.assertEqual(len(set(EVERYDAY_CLASSES)), len(EVERYDAY_CLASSES))
+
+    def test_default_classes_for_catalog(self):
+        self.assertEqual(
+            default_classes_for_catalog(COCO_CLASSES), list(EVERYDAY_CLASSES)
+        )
+        # COCO subset: everyday names it contains are enabled, airplane is not
+        self.assertEqual(
+            default_classes_for_catalog(["person", "car", "airplane"]), [0, 1]
+        )
+        # custom model with non-COCO names: everything enabled
+        self.assertEqual(default_classes_for_catalog(["stone", "rock"]), [0, 1])
+        self.assertEqual(default_classes_for_catalog(["person", "stone"]), [0, 1])
+        self.assertEqual(default_classes_for_catalog([]), [])
 
     def test_classes_are_sorted_and_deduplicated(self):
         cfg = AppConfig.from_dict({"enabled_classes": [3, 0, 3, 2]}, strict=True)
@@ -144,7 +204,8 @@ class ConfigValidationTests(unittest.TestCase):
             {"source_type": "webcam"},
             {"line_orientation": "diagonal"},
             {"enabled_classes": []},
-            {"enabled_classes": [0, 80]},
+            {"enabled_classes": [0, 1000]},
+            {"enabled_classes": [-1]},
             {"enabled_classes": [True]},
             {"enabled_classes": "all"},
             {"video_path": ""},
@@ -165,9 +226,12 @@ class ConfigValidationTests(unittest.TestCase):
         self.assertEqual(cfg.iou, 0.45)
         self.assertEqual(cfg.imgsz, 416)
 
-    def test_common_classes_subset(self):
-        self.assertTrue(set(COMMON_CLASSES).issubset(set(range(80))))
-        self.assertIn(0, COMMON_CLASSES)  # person
+    def test_everyday_classes_subset(self):
+        self.assertTrue(set(EVERYDAY_CLASSES).issubset(set(range(len(COCO_CLASSES)))))
+        self.assertIn(0, EVERYDAY_CLASSES)  # person
+        self.assertIn(63, EVERYDAY_CLASSES)  # laptop
+        self.assertIn(67, EVERYDAY_CLASSES)  # cell phone
+        self.assertNotIn(4, EVERYDAY_CLASSES)  # airplane
 
     def test_device_resolution(self):
         if not cuda_available():

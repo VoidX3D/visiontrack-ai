@@ -18,7 +18,7 @@ import cv2  # noqa: E402
 import numpy as np  # noqa: E402
 from PySide6.QtCore import QCoreApplication  # noqa: E402
 
-from app.config import OUTPUT_DIR, SAMPLE_VIDEO_REL, AppConfig  # noqa: E402
+from app.config import EVERYDAY_CLASSES, OUTPUT_DIR, SAMPLE_VIDEO_REL, AppConfig  # noqa: E402
 from app.pipeline import (  # noqa: E402
     STATE_ENDED,
     STATE_ERROR,
@@ -187,6 +187,10 @@ class PipelineEndToEndTests(unittest.TestCase):
         self.assertEqual(disp["annotated"].dtype, np.uint8)
         self.assertEqual(disp["raw"].shape, (432, 768, 3))
 
+        # the clip starts with a quiet street scene; wait until everyday objects appear
+        self.assertTrue(
+            wait_until(lambda: p.stats_snapshot()["detections_total"] > 0, 20.0)
+        )
         snap = p.stats_snapshot()
         self.assertEqual(
             snap["frames_processed"], p.stats_snapshot()["frames_processed"]
@@ -236,7 +240,7 @@ class PipelineEndToEndTests(unittest.TestCase):
         shot = new_files(snap_dir, before_snaps)[0]
         self.assertGreater(shot.stat().st_size, 1000)
         self.assertIsNotNone(cv2.imread(str(shot)))
-        self.assertTrue(h.has_toast("Snapshot saved"))
+        self.assertTrue(wait_until(lambda: h.has_toast("Snapshot saved"), 2.0))
 
         # ---- recording (start, wait for the writer, stop) ----------------
         rec_dir = OUTPUT_DIR / "recordings"
@@ -369,7 +373,8 @@ class PipelineEndToEndTests(unittest.TestCase):
             self.assertIn("Replay", p.last_error[1])
             ended_frames = p.stats_snapshot()["frames_processed"]
             self.assertGreaterEqual(ended_frames, 1)
-            self.assertIsNotNone(p.latest_display())
+            # the in-flight frame finishes publishing just after the ENDED signal
+            self.assertTrue(wait_until(lambda: p.latest_display() is not None, 3.0))
             # ended state survives stop(); replay via start() works
             p.stop()
             self.assertEqual(p.state, STATE_ENDED)
@@ -404,7 +409,7 @@ class PipelineEndToEndTests(unittest.TestCase):
         self.addCleanup(p.shutdown)
         cfg.enabled_classes.clear()
         cfg.conf = 0.1
-        self.assertEqual(len(p.config.enabled_classes), 80)
+        self.assertEqual(len(p.config.enabled_classes), len(EVERYDAY_CLASSES))
         self.assertAlmostEqual(p.config.conf, 0.35)
 
 
